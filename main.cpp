@@ -2,7 +2,6 @@
 #define UNICODE
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
-#include <mmsystem.h>
 #include <shellapi.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
@@ -73,55 +72,6 @@ LONGLONG localNow() {
 }
 
 float rnd() { return rand() / (float)RAND_MAX; }
-
-// ---------- Ton: beim Start berechnete WAVs im Speicher ----------
-const int RATE = 44100;
-struct Wav { BYTE *data; int samples; } tickWav, rollWav, loopWav;
-
-Wav makeWav(float dur) {
-    int n = (int)(dur * RATE);
-    DWORD bytes = n * 2, v;
-    BYTE *b = (BYTE *)calloc(1, 44 + bytes);
-    if (!b) return {nullptr, 0};
-    memcpy(b, "RIFF", 4); v = 36 + bytes; memcpy(b + 4, &v, 4);
-    memcpy(b + 8, "WAVEfmt ", 8); v = 16; memcpy(b + 16, &v, 4);
-    WAVEFORMATEX f = {WAVE_FORMAT_PCM, 1, RATE, RATE * 2, 2, 16, 0};
-    memcpy(b + 20, &f, 16);
-    memcpy(b + 36, "data", 4); memcpy(b + 40, &bytes, 4);
-    return {b, n};
-}
-
-void tone(Wav w, float at, float dur, float f0, float f1, bool square, float vol) {
-    if (!w.data) return;
-    short *out = (short *)(w.data + 44);
-    float phase = 0;
-    int first = (int)(at * RATE), n = (int)(dur * RATE);
-    for (int i = 0; i < n && first + i < w.samples; i++) {
-        float t = (float)i / n;
-        phase += f0 * powf(f1 / f0, t) / RATE;
-        float s = sinf(phase * 2 * PI);
-        if (square) s = s > 0 ? 1 : -1;
-        float mixed = out[first + i] + s * vol * powf(.001f, t) * 32767;
-        out[first + i] = (short)fmaxf(-32767, fminf(32767, mixed));
-    }
-}
-
-void makeSounds() {
-    tickWav = makeWav(.15f);
-    tone(tickWav, 0, .15f, 440, 440, true, .2f);
-    rollWav = makeWav(ROLL_TIME);
-    tone(rollWav, 0, ROLL_TIME, 200, 1600, true, .2f);
-    loopWav = makeWav(BEAT * 4);
-    const float melody[] = {392, 523, 392, 659};
-    for (int i = 0; i < 4; i++) {
-        tone(loopWav, i * BEAT, .3f, 150, 40, false, .75f);
-        tone(loopWav, i * BEAT, .25f, melody[i], melody[i], true, .15f);
-    }
-}
-
-void play(Wav w, DWORD flags = 0) {
-    if (w.data) PlaySoundW((LPCWSTR)w.data, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | flags);
-}
 
 // ---------- Feuerwerk ----------
 struct Particle { float x, y, vx, vy, rot, spin, size, life; int sprite; } parts[1024];
@@ -365,15 +315,10 @@ void tick() {
     if (sec == 0) {
         state = ROLL;
         phaseStart = seconds();
-        play(rollWav);
-    } else {
-        if (sec <= 10) play(tickWav);
-        InvalidateRect(hwnd, nullptr, FALSE);
-    }
+    } else InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void endPreview() {
-    PlaySoundW(nullptr, nullptr, 0);
     memset(parts, 0, sizeof parts);
     preview = false;
     state = COUNT;
@@ -423,7 +368,6 @@ void animate() {
     if (state == ROLL && now - phaseStart >= ROLL_TIME) {
         state = PARTY;
         phaseStart = nextBurst = now;
-        play(loopWav, SND_LOOP);
         for (int i = 0; i < 4; i++) burst();
     }
     if (state == PARTY) {
@@ -540,7 +484,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         MessageBoxW(nullptr, L"Direct2D oder die Schriftart konnte nicht geladen werden.", L"Silvester 67", MB_ICONERROR);
         return 1;
     }
-    makeSounds();
     loadLead();
 
     WNDCLASSW wc = {};

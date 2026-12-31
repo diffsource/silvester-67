@@ -1,6 +1,6 @@
 # Silvester 67
 
-Kleine native Windows-App: Countdown bis 2027, um Mitternacht rollt die 6 in 2026 zur 7 und eine riesige 67 füllt den Bildschirm, mit Beat und Feuerwerk aus kleinen 6en und 7en.
+Kleine native Windows-App: Countdown bis 2027, um Mitternacht rollt die 6 in 2026 zur 7 und eine riesige 67 füllt den Bildschirm, mit Feuerwerk aus kleinen 6en und 7en.
 
 Eine einzelne exe (rund 58 KB), geschrieben in C++ mit Win32, Direct2D und DirectWrite.
 
