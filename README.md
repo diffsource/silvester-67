@@ -14,11 +14,12 @@ Benötigt `g++` (MinGW-w64, zum Beispiel WinLibs) im `PATH`:
 
 ## Bedienung
 
-- `silvester67.exe` vor Mitternacht starten. Die App läuft unsichtbar im Hintergrund und erscheint eine Minute vorher von selbst im Vollbild.
+- `silvester67.exe` vor Mitternacht starten. Die App läuft unsichtbar im Hintergrund und erscheint eine Minute vorher von selbst im Vollbild (einstellbar).
 - Fenster vorher öffnen: Symbol neben der Uhr anklicken oder die exe noch einmal starten. Rechtsklick auf das Symbol: Beenden.
 
 Im Fenster:
 
+- Pfeil hoch/runter: wie lange vorher der Countdown erscheint, von 10 Sekunden bis 60 Minuten. Die App merkt sich den Wert.
 - Leertaste: Vorschau (endet nach 20 Sekunden oder mit Esc)
 - T: Test-Uhrzeit eintippen (`HHMM` oder `HHMMSS`), Enter startet. Die Animation läuft dann heute zu dieser Uhrzeit, danach zählt die App wieder bis Mitternacht.
 - Esc: zurück in den Hintergrund, einen Test abbrechen, im Vollbild beenden

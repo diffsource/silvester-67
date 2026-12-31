@@ -25,7 +25,7 @@ using D2D1::Matrix3x2F;
 using D2D1::Point2F;
 
 const float PI = 3.14159265f, BEAT = .48f, ROLL_TIME = 1.3f, PREVIEW_TIME = 20;
-const int SHOW_AT = 60; // Sekunden vorher aus dem Hintergrund auftauchen
+const int LEADS[] = {10, 30, 60, 120, 300, 600, 900, 1800, 3600}; // wählbare Vorlaufzeiten in Sekunden
 const UINT WM_TRAY = WM_APP, WM_OPEN = WM_APP + 1;
 const UINT32 INK = 0x14110F, PAPER = 0xFFF4DC, RED = 0xFF4D2E, PINK = 0xFF5FA2;
 
@@ -35,6 +35,7 @@ int W = 1, H = 1;
 bool fullscreen = false, preview = false, wasHidden = false;
 LONGLONG target, newYear; // Ortszeit in ms
 int lastSec = -1;
+int lead = 2; // Index in LEADS: so lange vorher erscheint der Countdown
 double phaseStart, lastFrame, nextBurst;
 float swing = BEAT;
 bool editing = false, badTime = false; // Eingabe der Test-Uhrzeit
@@ -224,6 +225,13 @@ bool ensureTarget() {
     return true;
 }
 
+const wchar_t *leadText() {
+    static wchar_t s[16];
+    int sec = LEADS[lead];
+    swprintf(s, 16, sec < 60 ? L"%d Sek." : L"%d Min.", sec < 60 ? sec : sec / 60);
+    return s;
+}
+
 void drawCount() {
     rt->Clear(ColorF(INK));
     char s[32];
@@ -263,9 +271,10 @@ void drawCount() {
     }
     sprintf(s, "%02d:%02d:%02d", lastSec / 3600, lastSec / 60 % 60, lastSec % 60);
     number(s, min(W * .13f, H * .19f), W * .5f, H * .76f, PAPER);
-    text(fullscreen ? (preview ? L"Esc: Test abbrechen" : L"Esc: Beenden")
-         : preview  ? testHint
-                    : L"Leertaste: Vorschau     T: Test-Uhrzeit     Esc: In den Hintergrund", L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
+    if (fullscreen) return;
+    wchar_t hint[128];
+    swprintf(hint, 128, L"\u2191\u2193: Erscheint %ls vorher     Leertaste: Vorschau     T: Test-Uhrzeit     Esc: Hintergrund", leadText());
+    text(preview ? testHint : hint, L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
 }
 
 void drawParty(float dt) {
@@ -351,7 +360,8 @@ void tick() {
     int sec = left <= 0 ? 0 : (int)((left + 999) / 1000);
     if (sec == lastSec) return;
     lastSec = sec;
-    if (sec <= SHOW_AT) { editing = false; setFullscreen(true); }
+    if (sec <= LEADS[lead]) { editing = false; setFullscreen(true); }
+    else setFullscreen(false);
     if (sec == 0) {
         state = ROLL;
         phaseStart = seconds();
@@ -371,6 +381,24 @@ void endPreview() {
     lastSec = -1;
     setFullscreen(false);
     tick();
+}
+
+void changeLead(int step) {
+    int next = lead + step;
+    if (next < 0 || next >= (int)ARRAYSIZE(LEADS)) return;
+    if (step > 0 && LEADS[next] >= lastSec) return; // würde sofort ins Vollbild springen
+    lead = next;
+    DWORD sec = LEADS[lead];
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Silvester67", L"Vorlauf", REG_DWORD, &sec, sizeof sec);
+    wasHidden = false; // falls das Vollbild dadurch endet: Fenster zeigen
+    lastSec = -1;
+    tick();
+}
+
+void loadLead() {
+    DWORD sec, size = sizeof sec;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Silvester67", L"Vorlauf", RRF_RT_REG_DWORD, nullptr, &sec, &size)) return;
+    for (int i = 0; i < (int)ARRAYSIZE(LEADS); i++) if (LEADS[i] == (int)sec) lead = i;
 }
 
 // Übernimmt die getippte Uhrzeit, wenn sie heute noch kommt
@@ -440,7 +468,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
-        if (w == 'T' && state == COUNT && lastSec > SHOW_AT) {
+        if (w == 'T' && state == COUNT && lastSec > LEADS[lead]) {
             memset(typed, 0, sizeof typed);
             badTime = false;
             editing = true;
@@ -451,7 +479,8 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             else if (fullscreen) DestroyWindow(h);
             else ShowWindow(h, SW_HIDE);
         }
-        if (w == VK_SPACE && state == COUNT && !preview && lastSec > SHOW_AT) {
+        if (state == COUNT && !(preview && fullscreen) && (w == VK_UP || w == VK_DOWN)) changeLead(w == VK_UP ? 1 : -1);
+        if (w == VK_SPACE && state == COUNT && !preview && lastSec > LEADS[lead]) {
             preview = true;
             target = localNow() + 5000;
             tick();
@@ -512,6 +541,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         return 1;
     }
     makeSounds();
+    loadLead();
 
     WNDCLASSW wc = {};
     wc.lpfnWndProc = proc;
@@ -531,7 +561,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     tray.hIcon = wc.hIcon;
     wcscpy(tray.szTip, L"Silvester 67");
     wcscpy(tray.szInfoTitle, L"Silvester 67 läuft im Hintergrund");
-    wcscpy(tray.szInfo, L"Erscheint eine Minute vor Mitternacht. Klick auf das Symbol öffnet das Fenster.");
+    swprintf(tray.szInfo, ARRAYSIZE(tray.szInfo), L"Erscheint %ls vor Mitternacht. Klick auf das Symbol öffnet das Fenster.", leadText());
     Shell_NotifyIconW(NIM_ADD, &tray);
     tick();
     SetTimer(hwnd, 1, 50, nullptr);
