@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silvester 67</title>
+<style>
+  :root { --ink: #14110f; --paper: #fff4dc; --beat: .48s; }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    height: 100vh; overflow: hidden; background: var(--ink); color: var(--paper);
+    font-family: Impact, "Arial Black", sans-serif; line-height: 1; user-select: none;
+  }
+  canvas, .scene { position: fixed; inset: 0; width: 100%; height: 100%; }
+  canvas { pointer-events: none; }
+  .scene { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+
+  /* Countdown */
+  .year { display: flex; font-size: min(38vw, 58vh); line-height: 1; }
+  .last { height: 1em; overflow: hidden; color: #ff4d2e; }
+  .last span { display: block; height: 1em; }
+  .clock { font-size: min(11vw, 16vh); margin-top: .25em; font-variant-numeric: tabular-nums; }
+  .final .year { display: none; }
+  .final .clock { font-size: min(60vw, 85vh); margin: 0; color: #ff4d2e; }
+  .roll .year { display: flex; }
+  .roll .clock { display: none; }
+  .roll .last span { transform: translateY(-1em); transition: transform .9s cubic-bezier(.6,-.4,.3,1.4); }
+
+  /* 67 */
+  #party { display: none; padding-bottom: 12vh; }
+  .party #count { display: none; }
+  .party #party { display: flex; }
+  .party { animation: colors calc(var(--beat) * 16) infinite; }
+  .digits { display: flex; gap: .04em; font-size: min(74vw, 72vh); animation: slam .5s cubic-bezier(.2,1.6,.4,1) both; }
+  .digits b {
+    font-weight: 400; color: var(--paper); -webkit-text-stroke: .02em var(--ink); paint-order: stroke fill;
+    text-shadow: .012em .012em var(--ink), .024em .024em var(--ink), .036em .036em var(--ink), .048em .048em var(--ink), .06em .06em var(--ink);
+    animation: weigh var(--beat) ease-in-out .5s infinite alternate both;
+  }
+  .digits b + b { animation-direction: alternate-reverse; }
+  .label { position: fixed; bottom: 3vh; font-size: min(7vw, 9vh); color: var(--ink); }
+
+  @keyframes slam { from { transform: scale(6) rotate(-25deg); opacity: 0; } }
+  @keyframes weigh {
+    from { transform: translateY(-9%) rotate(-7deg) scale(1.05); }
+    to   { transform: translateY(9%) rotate(7deg) scale(.93); }
+  }
+  @keyframes colors {
+    0%, 100% { background: #ff4d2e; } 25% { background: #ffc21a; }
+    50% { background: #19b88a; } 75% { background: #4c8dff; }
+  }
+  @media (prefers-reduced-motion: reduce) { :root { --beat: 1.6s; } .digits { animation: none; } }
+
+  .controls { position: fixed; bottom: 3vh; left: 0; right: 0; display: flex; gap: 12px; justify-content: center; }
+  .final .controls, .roll .controls, .party .controls { display: none; }
+  button {
+    font: 600 16px/1 system-ui, sans-serif; padding: 14px 20px; cursor: pointer;
+    background: var(--paper); color: var(--ink); border: 2px solid var(--paper); border-radius: 6px;
+  }
+  #preview { background: none; color: var(--paper); }
+  button:focus-visible { outline: 3px solid #ff4d2e; outline-offset: 3px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main class="scene" id="count">
+  <div class="year" aria-label="2026">202<div class="last"><span>6</span><span>7</span></div></div>
+  <div class="clock" id="clock"></div>
+</main>
+<section class="scene" id="party" aria-label="67! Frohes neues Jahr 2027">
+  <div class="digits"><b>6</b><b>7</b></div>
+  <div class="label">FROHES NEUES 2027</div>
+</section>
+<canvas id="fx"></canvas>
+<div class="controls">
+  <button id="start">Vollbild und Ton an</button>
+  <button id="preview">Vorschau</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const NEW_YEAR = new Date(2027, 0, 1).getTime(); // lokale Zeit
+const BEAT = 480, PREVIEW_MS = 20000;
+const cls = document.body.classList;
+let target = NEW_YEAR, running = false, lastSec = null, audio = null, beatTimer = null;
+
+function format(sec) {
+  return [sec / 3600, sec / 60 % 60, sec % 60].map(n => String(Math.floor(n)).padStart(2, '0')).join(':');
+}
+console.assert(format(3661) === '01:01:01' && format(59) === '00:00:59', 'format() ist kaputt');
+
+function tick() {
+  if (running) return;
+  const sec = Math.ceil((target - Date.now()) / 1000);
+  if (sec <= 0) return celebrate();
+  if (sec === lastSec) return;
+  lastSec = sec;
+  cls.toggle('final', sec <= 10);
+  $('clock').textContent = sec <= 10 ? sec : format(sec);
+  if (sec <= 10) tone(440, .12, 'square', .15);
+}
+
+function celebrate() {
+  running = true;
+  cls.remove('final');
+  cls.add('roll');
+  tone(200, 1.1, 'sawtooth', .15, 1200);
+  setTimeout(() => {
+    cls.replace('roll', 'party');
+    tone(160, .9, 'sine', .9, 30);
+    for (let i = 0; i < 5; i++) burst(Math.random() * innerWidth, Math.random() * innerHeight * .7);
+    let n = 0;
+    beatTimer = setInterval(() => {
+      tone(150, .22, 'sine', .7, 40);
+      tone([392, 523, 392, 659][n % 4], .2, 'square', .12);
+      if (n++ % 2 === 0) burst(Math.random() * innerWidth, Math.random() * innerHeight * .6);
+    }, BEAT);
+  }, 1300);
+  if (target !== NEW_YEAR) setTimeout(endPreview, PREVIEW_MS);
+}
+
+function endPreview() {
+  clearInterval(beatTimer);
+  cls.remove('party');
+  parts.length = 0;
+  target = NEW_YEAR;
+  lastSec = null;
+  running = false;
+}
+
+function tone(freq, dur, type, vol, endFreq = freq) {
+  if (!audio) return;
+  const t = audio.currentTime, osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  osc.frequency.exponentialRampToValueAtTime(endFreq, t + dur);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(.001, t + dur);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + dur);
+}
+
+// Feuerwerk aus kleinen 6en und 7en
+const canvas = $('fx'), ctx = canvas.getContext('2d'), parts = [];
+function resize() { canvas.width = innerWidth; canvas.height = innerHeight; }
+addEventListener('resize', resize);
+resize();
+
+function burst(x, y) {
+  if (document.hidden) return; // sonst staut sich im Hintergrund-Tab alles an
+  const unit = Math.min(innerWidth, innerHeight);
+  for (let i = 0; i < 67; i++) {
+    const a = Math.random() * Math.PI * 2, v = unit * (.2 + Math.random() * .9);
+    parts.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, rot: a, spin: Math.random() * 10 - 5,
+      size: unit * (.03 + Math.random() * .05), life: 2.2, char: i % 2 ? '7' : '6',
+      color: ['#fff4dc', '#14110f', '#ff5fa2'][i % 3],
+    });
+  }
+}
+
+let prev = performance.now();
+function frame(now) {
+  const dt = Math.min((now - prev) / 1000, .05);
+  prev = now;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    if ((p.life -= dt) <= 0) { parts.splice(i, 1); continue; }
+    p.vy += innerHeight * .7 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.spin * dt;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.globalAlpha = Math.min(1, p.life);
+    ctx.fillStyle = p.color;
+    ctx.font = `${p.size}px Impact, "Arial Black", sans-serif`;
+    ctx.fillText(p.char, 0, 0);
+    ctx.restore();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Ton, Vollbild und Wachbleiben erlaubt der Browser erst nach einem Klick
+function enableSound() {
+  audio ??= new AudioContext();
+  audio.resume();
+}
+function stayAwake() { navigator.wakeLock?.request('screen').catch(() => {}); }
+
+$('start').onclick = () => {
+  enableSound();
+  stayAwake();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) stayAwake(); });
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  $('start').hidden = true;
+};
+$('preview').onclick = () => { enableSound(); target = Date.now() + 5000; tick(); };
+
+setInterval(tick, 100);
+tick();
+</script>
+</body>
+</html>

@@ -1,0 +1,432 @@
+// Silvester 67: Countdown bis 2027, dann riesige 67. Nur Win32, Direct2D, DirectWrite.
+#define UNICODE
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <mmsystem.h>
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
+#include <algorithm>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#ifndef NEW_YEAR // zum Testen: -DNEW_YEAR="{2026,12,0,31,21,30,0,0}" (Jahr,Monat,0,Tag,Std,Min,Sek,ms)
+#define NEW_YEAR {2027, 1, 0, 1, 0, 0, 0, 0}
+#endif
+
+using std::max;
+using std::min;
+using D2D1::ColorF;
+using D2D1::Matrix3x2F;
+using D2D1::Point2F;
+
+const float PI = 3.14159265f, BEAT = .48f, ROLL_TIME = 1.3f, PREVIEW_TIME = 20;
+const UINT32 INK = 0x14110F, PAPER = 0xFFF4DC, RED = 0xFF4D2E, PINK = 0xFF5FA2;
+
+enum State { COUNT, ROLL, PARTY } state = COUNT;
+HWND hwnd;
+int W = 1, H = 1;
+bool fullscreen = false, preview = false;
+LONGLONG target, newYear; // Ortszeit in ms
+int lastSec = -1;
+double phaseStart, lastFrame, nextBurst;
+float swing = BEAT;
+WINDOWPLACEMENT windowed = {sizeof windowed};
+
+ID2D1Factory *d2d;
+IDWriteFactory *dwrite;
+ID2D1HwndRenderTarget *rt;
+ID2D1SolidColorBrush *brush;
+ID2D1Bitmap *sprites[6]; // 6 und 7 in drei Farben
+ID2D1PathGeometry *glyphs[11]; // 0-9 und ':', Schriftgröße 1000
+D2D1_POINT_2F centers[11];
+
+double seconds() {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / freq.QuadPart;
+}
+
+LONGLONG toMs(const SYSTEMTIME &st) {
+    FILETIME ft;
+    SystemTimeToFileTime(&st, &ft);
+    return (((LONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000;
+}
+
+LONGLONG localNow() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return toMs(st);
+}
+
+float rnd() { return rand() / (float)RAND_MAX; }
+
+// ---------- Ton: beim Start berechnete WAVs im Speicher ----------
+const int RATE = 44100;
+struct Wav { BYTE *data; int samples; } tickWav, rollWav, loopWav;
+
+Wav makeWav(float dur) {
+    int n = (int)(dur * RATE);
+    DWORD bytes = n * 2, v;
+    BYTE *b = (BYTE *)calloc(1, 44 + bytes);
+    if (!b) return {nullptr, 0};
+    memcpy(b, "RIFF", 4); v = 36 + bytes; memcpy(b + 4, &v, 4);
+    memcpy(b + 8, "WAVEfmt ", 8); v = 16; memcpy(b + 16, &v, 4);
+    WAVEFORMATEX f = {WAVE_FORMAT_PCM, 1, RATE, RATE * 2, 2, 16, 0};
+    memcpy(b + 20, &f, 16);
+    memcpy(b + 36, "data", 4); memcpy(b + 40, &bytes, 4);
+    return {b, n};
+}
+
+void tone(Wav w, float at, float dur, float f0, float f1, bool square, float vol) {
+    if (!w.data) return;
+    short *out = (short *)(w.data + 44);
+    float phase = 0;
+    int first = (int)(at * RATE), n = (int)(dur * RATE);
+    for (int i = 0; i < n && first + i < w.samples; i++) {
+        float t = (float)i / n;
+        phase += f0 * powf(f1 / f0, t) / RATE;
+        float s = sinf(phase * 2 * PI);
+        if (square) s = s > 0 ? 1 : -1;
+        float mixed = out[first + i] + s * vol * powf(.001f, t) * 32767;
+        out[first + i] = (short)fmaxf(-32767, fminf(32767, mixed));
+    }
+}
+
+void makeSounds() {
+    tickWav = makeWav(.15f);
+    tone(tickWav, 0, .15f, 440, 440, true, .2f);
+    rollWav = makeWav(ROLL_TIME);
+    tone(rollWav, 0, ROLL_TIME, 200, 1600, true, .2f);
+    loopWav = makeWav(BEAT * 4);
+    const float melody[] = {392, 523, 392, 659};
+    for (int i = 0; i < 4; i++) {
+        tone(loopWav, i * BEAT, .3f, 150, 40, false, .75f);
+        tone(loopWav, i * BEAT, .25f, melody[i], melody[i], true, .15f);
+    }
+}
+
+void play(Wav w, DWORD flags = 0) {
+    if (w.data) PlaySoundW((LPCWSTR)w.data, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | flags);
+}
+
+// ---------- Feuerwerk ----------
+struct Particle { float x, y, vx, vy, rot, spin, size, life; int sprite; } parts[1024];
+int nextPart = 0;
+
+void burst() {
+    float x = rnd() * W, y = rnd() * H * .65f, unit = (float)min(W, H);
+    for (int i = 0; i < 67; i++) {
+        float a = rnd() * 2 * PI, v = unit * (.2f + rnd() * .9f);
+        parts[nextPart++ % 1024] = {x, y, cosf(a) * v, sinf(a) * v, rnd() * 360, rnd() * 570 - 285,
+                                    unit * (.03f + rnd() * .05f), 2.2f, i % 6};
+    }
+}
+
+// ---------- Zeichnen ----------
+template <class T> void release(T *&p) { if (p) p->Release(); p = nullptr; }
+
+bool loadGlyphs() {
+    IDWriteFontCollection *fonts;
+    if (FAILED(dwrite->GetSystemFontCollection(&fonts))) return false;
+    UINT32 index = 0;
+    BOOL found = FALSE;
+    fonts->FindFamilyName(L"Impact", &index, &found);
+    if (!found) fonts->FindFamilyName(L"Arial", &index, &found);
+    IDWriteFontFamily *family;
+    IDWriteFont *font;
+    IDWriteFontFace *face;
+    if (!found || FAILED(fonts->GetFontFamily(index, &family)) ||
+        FAILED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font)) ||
+        FAILED(font->CreateFontFace(&face))) return false;
+    for (UINT32 i = 0; i < 11; i++) {
+        UINT32 code = '0' + i; // ':' folgt in ASCII direkt auf '9'
+        UINT16 id;
+        ID2D1GeometrySink *sink;
+        D2D1_RECT_F r;
+        if (FAILED(face->GetGlyphIndices(&code, 1, &id)) || FAILED(d2d->CreatePathGeometry(&glyphs[i])) ||
+            FAILED(glyphs[i]->Open(&sink))) return false;
+        face->GetGlyphRunOutline(1000, &id, nullptr, nullptr, 1, FALSE, FALSE, sink);
+        sink->Close();
+        sink->Release();
+        glyphs[i]->GetBounds(nullptr, &r);
+        centers[i] = Point2F((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    }
+    return true; // Schriftobjekte leben bis zum Prozessende
+}
+
+Matrix3x2F place(int g, float size, float x, float y, float rot = 0) {
+    return Matrix3x2F::Translation(-centers[g].x, -centers[g].y) *
+           Matrix3x2F::Scale(size / 1000, size / 1000) *
+           Matrix3x2F::Rotation(rot) * Matrix3x2F::Translation(x, y);
+}
+
+void glyph(ID2D1RenderTarget *t, int g, float size, float x, float y, UINT32 color) {
+    brush->SetColor(ColorF(color));
+    t->SetTransform(place(g, size, x, y));
+    t->FillGeometry(glyphs[g], brush);
+    t->SetTransform(Matrix3x2F::Identity());
+}
+
+void number(const char *s, float size, float cx, float cy, UINT32 color) {
+    float x = cx - (strlen(s) - 1) * size * .29f;
+    for (; *s; s++, x += size * .58f) glyph(rt, *s - '0', size, x, cy, color);
+}
+
+void text(const wchar_t *s, const wchar_t *font, float size, float cy, UINT32 color) {
+    IDWriteTextFormat *f;
+    if (FAILED(dwrite->CreateTextFormat(font, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                        DWRITE_FONT_STRETCH_NORMAL, size, L"de", &f))) return;
+    f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    brush->SetColor(ColorF(color));
+    rt->DrawText(s, wcslen(s), f, D2D1::RectF(0, cy - size, (float)W, cy + size), brush);
+    f->Release();
+}
+
+void dropTarget() {
+    for (auto &s : sprites) release(s);
+    release(brush);
+    release(rt);
+}
+
+bool ensureTarget() {
+    if (rt) return true;
+    // 96 DPI: Koordinaten sind immer echte Pixel
+    if (FAILED(d2d->CreateHwndRenderTarget(
+            D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(), 96, 96),
+            D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(W, H)), &rt)) ||
+        FAILED(rt->CreateSolidColorBrush(ColorF(PAPER), &brush))) { dropTarget(); return false; }
+    const UINT32 colors[] = {PAPER, INK, PINK};
+    for (int i = 0; i < 6; i++) {
+        ID2D1BitmapRenderTarget *b;
+        if (FAILED(rt->CreateCompatibleRenderTarget(D2D1::SizeF(160, 160), &b))) { dropTarget(); return false; }
+        b->BeginDraw();
+        b->Clear(ColorF(0, 0));
+        glyph(b, 6 + i % 2, 190, 80, 80, colors[i % 3]);
+        HRESULT hr = b->EndDraw();
+        if (SUCCEEDED(hr)) hr = b->GetBitmap(&sprites[i]);
+        b->Release();
+        if (FAILED(hr)) { dropTarget(); return false; }
+    }
+    return true;
+}
+
+void drawCount() {
+    rt->Clear(ColorF(INK));
+    char s[32];
+    if (state == COUNT && lastSec <= 10) {
+        sprintf(s, "%d", lastSec);
+        number(s, min(W * .85f, H * 1.05f), W * .5f, H * .5f, RED);
+        return;
+    }
+    float size = min(W * .4f, H * .66f), step = size * .56f, cy = H * (state == ROLL ? .5f : .38f);
+    float x = W * .5f - step * 1.5f;
+    glyph(rt, 2, size, x, cy, PAPER);
+    glyph(rt, 0, size, x + step, cy, PAPER);
+    glyph(rt, 2, size, x + step * 2, cy, PAPER);
+    x += step * 3;
+    if (state == ROLL) {
+        float t = min(1.f, (float)(seconds() - phaseStart) / .9f), u = t - 1;
+        float e = 1 + 2.7f * u * u * u + 1.7f * u * u; // schwingt leicht über
+        rt->PushAxisAlignedClip(D2D1::RectF(x - step, cy - size * .5f, x + step, cy + size * .5f), D2D1_ANTIALIAS_MODE_ALIASED);
+        glyph(rt, 6, size, x, cy - size * e, RED);
+        glyph(rt, 7, size, x, cy + size * (1 - e), RED);
+        rt->PopAxisAlignedClip();
+        return;
+    }
+    glyph(rt, 6, size, x, cy, RED);
+    sprintf(s, "%02d:%02d:%02d", lastSec / 3600, lastSec / 60 % 60, lastSec % 60);
+    number(s, min(W * .13f, H * .19f), W * .5f, H * .76f, PAPER);
+    text(L"Leertaste: Vorschau     Esc: Beenden", L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
+}
+
+void drawParty(float dt) {
+    float t = (float)(seconds() - phaseStart);
+    const ColorF bg[] = {ColorF(RED), ColorF(0xFFC21A), ColorF(0x19B88A), ColorF(0x4C8DFF)};
+    float p = t / (BEAT * 4), k = p - floorf(p);
+    ColorF a = bg[(int)p % 4], b = bg[((int)p + 1) % 4];
+    rt->Clear(ColorF(a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k));
+
+    float size = min(W * .74f, H * .82f), s = cosf(PI * t / swing);
+    float u = min(1.f, t / .45f) - 1, slam = 1 + 2.7f * u * u * u + 1.7f * u * u; // 0 bis 1
+    Matrix3x2F enter = Matrix3x2F::Scale(6 - 5 * slam, 6 - 5 * slam, Point2F(W * .5f, H * .44f)) *
+                       Matrix3x2F::Rotation(-25 * (1 - slam), Point2F(W * .5f, H * .44f));
+    for (int i = 0; i < 2; i++) {
+        float dir = i ? -s : s, em = size * (.99f + .06f * dir);
+        float x = W * .5f + (i ? .3f : -.3f) * size, y = H * .44f - .08f * dir * size;
+        brush->SetColor(ColorF(INK));
+        for (int d = 14; d >= 0; d--) {
+            float off = size * .06f * d / 14;
+            rt->SetTransform(place(6 + i, em, x + off, y + off, -7 * dir) * enter);
+            rt->FillGeometry(glyphs[6 + i], brush);
+            if (d % 14 == 0) rt->DrawGeometry(glyphs[6 + i], brush, 20);
+        }
+        brush->SetColor(ColorF(PAPER));
+        rt->FillGeometry(glyphs[6 + i], brush);
+    }
+    rt->SetTransform(Matrix3x2F::Identity());
+    text(L"FROHES NEUES 2027", L"Impact", min(W * .07f, H * .09f), H * .93f, INK);
+
+    for (auto &q : parts) {
+        if (q.life <= 0) continue;
+        q.life -= dt;
+        q.vy += H * .7f * dt;
+        q.x += q.vx * dt;
+        q.y += q.vy * dt;
+        q.rot += q.spin * dt;
+        rt->SetTransform(Matrix3x2F::Rotation(q.rot) * Matrix3x2F::Translation(q.x, q.y));
+        float h = q.size * .42f;
+        rt->DrawBitmap(sprites[q.sprite], D2D1::RectF(-h, -h, h, h), max(0.f, min(1.f, q.life)));
+    }
+    rt->SetTransform(Matrix3x2F::Identity());
+}
+
+void render() {
+    if (!ensureTarget()) { Sleep(50); return; }
+    double now = seconds();
+    float dt = min(.05f, (float)(now - lastFrame));
+    lastFrame = now;
+    rt->BeginDraw();
+    if (state == PARTY) drawParty(dt); else drawCount();
+    if (rt->EndDraw() == D2DERR_RECREATE_TARGET) dropTarget();
+    else if (rt->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED) Sleep(50); // sonst ohne VSync volle CPU-Last
+}
+
+// ---------- Ablauf ----------
+void setFullscreen(bool on) {
+    if (on == fullscreen) return;
+    fullscreen = on;
+    if (on) {
+        GetWindowPlacement(hwnd, &windowed);
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        MONITORINFO mi = {sizeof mi};
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+        RECT r = mi.rcMonitor;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd);
+    } else {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+        SetWindowPlacement(hwnd, &windowed);
+    }
+}
+
+void tick() {
+    if (state != COUNT) return;
+    LONGLONG left = target - localNow();
+    int sec = left <= 0 ? 0 : (int)((left + 999) / 1000);
+    if (sec == lastSec) return;
+    lastSec = sec;
+    if (sec <= 10) setFullscreen(true);
+    if (sec == 0) {
+        state = ROLL;
+        phaseStart = seconds();
+        play(rollWav);
+    } else {
+        if (sec <= 10) play(tickWav);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void endPreview() {
+    PlaySoundW(nullptr, nullptr, 0);
+    memset(parts, 0, sizeof parts);
+    preview = false;
+    state = COUNT;
+    target = newYear;
+    lastSec = -1;
+    setFullscreen(false);
+    tick();
+}
+
+void animate() {
+    double now = seconds();
+    if (state == ROLL && now - phaseStart >= ROLL_TIME) {
+        state = PARTY;
+        phaseStart = nextBurst = now;
+        play(loopWav, SND_LOOP);
+        for (int i = 0; i < 4; i++) burst();
+    }
+    if (state == PARTY) {
+        if (now >= nextBurst) { burst(); nextBurst = now + BEAT * 2; }
+        if (preview && now - phaseStart >= PREVIEW_TIME) { endPreview(); return; }
+    }
+    render();
+}
+
+LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_TIMER: tick(); return 0;
+    case WM_PAINT: ValidateRect(h, nullptr); render(); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE:
+        if (w == SIZE_MINIMIZED) return 0;
+        W = max(1, (int)LOWORD(l));
+        H = max(1, (int)HIWORD(l));
+        if (rt && FAILED(rt->Resize(D2D1::SizeU(W, H)))) dropTarget();
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_SETCURSOR:
+        if (fullscreen) { SetCursor(nullptr); return TRUE; }
+        break;
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) { if (preview) endPreview(); else DestroyWindow(h); }
+        if (w == VK_SPACE && state == COUNT && !preview && lastSec > 10) {
+            preview = true;
+            target = localNow() + 5000;
+            tick();
+        }
+        return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    srand(GetTickCount());
+    newYear = target = toMs(SYSTEMTIME NEW_YEAR);
+    BOOL animations = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+    if (!animations) swing = 1.6f; // Windows-Einstellung "weniger Bewegung"
+
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d)) ||
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown **)&dwrite)) ||
+        !loadGlyphs()) {
+        MessageBoxW(nullptr, L"Direct2D oder die Schriftart konnte nicht geladen werden.", L"Silvester 67", MB_ICONERROR);
+        return 1;
+    }
+    makeSounds();
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = L"Silvester67";
+    RegisterClassW(&wc);
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    hwnd = CreateWindowW(wc.lpszClassName, L"Silvester 67", WS_OVERLAPPEDWINDOW, sw / 4, sh / 4, sw / 2, sh / 2,
+                         nullptr, nullptr, inst, nullptr);
+    if (!hwnd) return 1;
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED); // PC und Bildschirm wach halten
+    tick();
+    ShowWindow(hwnd, SW_SHOW);
+    SetTimer(hwnd, 1, 50, nullptr);
+
+    MSG m;
+    for (;;) {
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) return 0;
+            DispatchMessageW(&m);
+        }
+        if (state == COUNT) WaitMessage(); else animate();
+    }
+}
