@@ -34,6 +34,9 @@ LONGLONG target, newYear; // Ortszeit in ms
 int lastSec = -1;
 double phaseStart, lastFrame, nextBurst;
 float swing = BEAT;
+bool editing = false, badTime = false; // Eingabe der Test-Uhrzeit
+char typed[7] = "";                    // HHMMSS
+wchar_t testHint[64];
 WINDOWPLACEMENT windowed = {sizeof windowed};
 
 ID2D1Factory *d2d;
@@ -241,9 +244,22 @@ void drawCount() {
         return;
     }
     glyph(rt, 6, size, x, cy, RED);
+    if (editing) {
+        float em = min(W * .13f, H * .19f), sx = W * .5f - 3.5f * .58f * em;
+        for (int i = 0, slot = 0; i < 8; i++) {
+            bool colon = i % 3 == 2;
+            bool filled = !colon && slot < (int)strlen(typed);
+            glyph(rt, colon ? 10 : filled ? typed[slot] - '0' : 0, em, sx + i * .58f * em, H * .76f, filled ? RED : 0x5A524A);
+            slot += !colon;
+        }
+        text(badTime ? L"Ungültig oder heute schon vorbei. Andere Uhrzeit eintippen."
+                     : L"Test-Uhrzeit eintippen (HHMM oder HHMMSS)     Enter: Start     Esc: Abbrechen",
+             L"Segoe UI", max(13.f, H * .026f), H * .93f, badTime ? RED : PAPER);
+        return;
+    }
     sprintf(s, "%02d:%02d:%02d", lastSec / 3600, lastSec / 60 % 60, lastSec % 60);
     number(s, min(W * .13f, H * .19f), W * .5f, H * .76f, PAPER);
-    text(L"Leertaste: Vorschau     Esc: Beenden", L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
+    text(preview ? testHint : L"Leertaste: Vorschau     T: Test-Uhrzeit     Esc: Beenden", L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
 }
 
 void drawParty(float dt) {
@@ -324,7 +340,7 @@ void tick() {
     int sec = left <= 0 ? 0 : (int)((left + 999) / 1000);
     if (sec == lastSec) return;
     lastSec = sec;
-    if (sec <= 10) setFullscreen(true);
+    if (sec <= 10) { editing = false; setFullscreen(true); }
     if (sec == 0) {
         state = ROLL;
         phaseStart = seconds();
@@ -344,6 +360,23 @@ void endPreview() {
     lastSec = -1;
     setFullscreen(false);
     tick();
+}
+
+// Übernimmt die getippte Uhrzeit, wenn sie heute noch kommt
+bool startTest() {
+    int n = strlen(typed), v[3] = {};
+    if (n != 4 && n != 6) return false;
+    for (int i = 0; i < n; i++) v[i / 2] = v[i / 2] * 10 + typed[i] - '0';
+    if (v[0] > 23 || v[1] > 59 || v[2] > 59) return false;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    st.wHour = v[0]; st.wMinute = v[1]; st.wSecond = v[2]; st.wMilliseconds = 0;
+    if (toMs(st) <= localNow()) return false;
+    target = toMs(st);
+    preview = true;
+    swprintf(testHint, 64, L"Test: löst um %02d:%02d:%02d aus     T: Ändern     Esc: Abbrechen", v[0], v[1], v[2]);
+    lastSec = -1;
+    return true;
 }
 
 void animate() {
@@ -376,7 +409,32 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_SETCURSOR:
         if (fullscreen) { SetCursor(nullptr); return TRUE; }
         break;
+    case WM_CHAR:
+        if (editing && w >= '0' && w <= '9' && strlen(typed) < 6) {
+            typed[strlen(typed)] = (char)w; // Rest ist immer 0
+            badTime = false;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_KEYDOWN:
+        if (editing) {
+            if (w == VK_ESCAPE) editing = false;
+            if (w == VK_BACK && *typed) { typed[strlen(typed) - 1] = 0; badTime = false; }
+            if (w == VK_RETURN) {
+                editing = !startTest();
+                badTime = editing;
+                if (editing) memset(typed, 0, sizeof typed);
+                else tick();
+            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if (w == 'T' && state == COUNT && lastSec > 10) {
+            memset(typed, 0, sizeof typed);
+            badTime = false;
+            editing = true;
+            InvalidateRect(h, nullptr, FALSE);
+        }
         if (w == VK_ESCAPE) { if (preview) endPreview(); else DestroyWindow(h); }
         if (w == VK_SPACE && state == COUNT && !preview && lastSec > 10) {
             preview = true;
@@ -425,6 +483,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     for (;;) {
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) return 0;
+            TranslateMessage(&m);
             DispatchMessageW(&m);
         }
         if (state == COUNT) WaitMessage(); else animate();

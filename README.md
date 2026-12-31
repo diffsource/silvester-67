@@ -16,7 +16,8 @@ Benötigt `g++` (MinGW-w64, zum Beispiel WinLibs) im `PATH`:
 
 - `silvester67.exe` vor Mitternacht starten. Das Fenster darf minimiert sein: Für die letzten 10 Sekunden kommt es von selbst im Vollbild nach vorne.
 - Leertaste: Vorschau (endet nach 20 Sekunden oder mit Esc)
-- Esc: beenden
+- T: Test-Uhrzeit eintippen (`HHMM` oder `HHMMSS`), Enter startet. Die Animation läuft dann heute zu dieser Uhrzeit, danach zählt die App wieder bis Mitternacht.
+- Esc: beenden, einen Test abbrechen
 
 Die App nutzt die Ortszeit des PCs und hält PC und Bildschirm wach, solange sie läuft.
 
