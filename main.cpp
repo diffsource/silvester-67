@@ -3,6 +3,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <mmsystem.h>
+#include <shellapi.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
 #include <dwrite.h>
@@ -24,12 +25,14 @@ using D2D1::Matrix3x2F;
 using D2D1::Point2F;
 
 const float PI = 3.14159265f, BEAT = .48f, ROLL_TIME = 1.3f, PREVIEW_TIME = 20;
+const int SHOW_AT = 60; // Sekunden vorher aus dem Hintergrund auftauchen
+const UINT WM_TRAY = WM_APP, WM_OPEN = WM_APP + 1;
 const UINT32 INK = 0x14110F, PAPER = 0xFFF4DC, RED = 0xFF4D2E, PINK = 0xFF5FA2;
 
 enum State { COUNT, ROLL, PARTY } state = COUNT;
 HWND hwnd;
 int W = 1, H = 1;
-bool fullscreen = false, preview = false;
+bool fullscreen = false, preview = false, wasHidden = false;
 LONGLONG target, newYear; // Ortszeit in ms
 int lastSec = -1;
 double phaseStart, lastFrame, nextBurst;
@@ -38,6 +41,7 @@ bool editing = false, badTime = false; // Eingabe der Test-Uhrzeit
 char typed[7] = "";                    // HHMMSS
 wchar_t testHint[64];
 WINDOWPLACEMENT windowed = {sizeof windowed};
+NOTIFYICONDATAW tray = {sizeof tray};
 
 ID2D1Factory *d2d;
 IDWriteFactory *dwrite;
@@ -259,7 +263,9 @@ void drawCount() {
     }
     sprintf(s, "%02d:%02d:%02d", lastSec / 3600, lastSec / 60 % 60, lastSec % 60);
     number(s, min(W * .13f, H * .19f), W * .5f, H * .76f, PAPER);
-    text(preview ? testHint : L"Leertaste: Vorschau     T: Test-Uhrzeit     Esc: Beenden", L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
+    text(fullscreen ? (preview ? L"Esc: Test abbrechen" : L"Esc: Beenden")
+         : preview  ? testHint
+                    : L"Leertaste: Vorschau     T: Test-Uhrzeit     Esc: In den Hintergrund", L"Segoe UI", max(13.f, H * .026f), H * .93f, PAPER);
 }
 
 void drawParty(float dt) {
@@ -319,6 +325,7 @@ void setFullscreen(bool on) {
     if (on == fullscreen) return;
     fullscreen = on;
     if (on) {
+        wasHidden = !IsWindowVisible(hwnd);
         GetWindowPlacement(hwnd, &windowed);
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         MONITORINFO mi = {sizeof mi};
@@ -328,7 +335,11 @@ void setFullscreen(bool on) {
         SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);
     } else {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        if (wasHidden) {
+            ShowWindow(hwnd, SW_HIDE);
+            windowed.showCmd = SW_HIDE;
+        }
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | (wasHidden ? 0 : WS_VISIBLE));
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
         SetWindowPlacement(hwnd, &windowed);
     }
@@ -340,7 +351,7 @@ void tick() {
     int sec = left <= 0 ? 0 : (int)((left + 999) / 1000);
     if (sec == lastSec) return;
     lastSec = sec;
-    if (sec <= 10) { editing = false; setFullscreen(true); }
+    if (sec <= SHOW_AT) { editing = false; setFullscreen(true); }
     if (sec == 0) {
         state = ROLL;
         phaseStart = seconds();
@@ -429,25 +440,64 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
-        if (w == 'T' && state == COUNT && lastSec > 10) {
+        if (w == 'T' && state == COUNT && lastSec > SHOW_AT) {
             memset(typed, 0, sizeof typed);
             badTime = false;
             editing = true;
             InvalidateRect(h, nullptr, FALSE);
         }
-        if (w == VK_ESCAPE) { if (preview) endPreview(); else DestroyWindow(h); }
-        if (w == VK_SPACE && state == COUNT && !preview && lastSec > 10) {
+        if (w == VK_ESCAPE) {
+            if (preview) endPreview();
+            else if (fullscreen) DestroyWindow(h);
+            else ShowWindow(h, SW_HIDE);
+        }
+        if (w == VK_SPACE && state == COUNT && !preview && lastSec > SHOW_AT) {
             preview = true;
             target = localNow() + 5000;
             tick();
         }
         return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_SYSCOMMAND:
+        if ((w & 0xFFF0) == SC_MINIMIZE) { ShowWindow(h, SW_HIDE); return 0; }
+        break;
+    case WM_CLOSE:
+        if (fullscreen) SendMessageW(h, WM_KEYDOWN, VK_ESCAPE, 0);
+        else ShowWindow(h, SW_HIDE); // läuft im Hintergrund weiter
+        return 0;
+    case WM_OPEN:
+        ShowWindow(h, SW_SHOW);
+        SetForegroundWindow(h);
+        return 0;
+    case WM_TRAY:
+        if (l == WM_LBUTTONUP) PostMessageW(h, WM_OPEN, 0, 0);
+        if (l == WM_RBUTTONUP) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, 1, L"Öffnen");
+            AppendMenuW(menu, MF_STRING, 2, L"Beenden");
+            POINT p;
+            GetCursorPos(&p);
+            SetForegroundWindow(h); // sonst schließt das Menü nicht beim Klick daneben
+            int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, nullptr);
+            DestroyMenu(menu);
+            if (cmd == 1) PostMessageW(h, WM_OPEN, 0, 0);
+            if (cmd == 2) DestroyWindow(h);
+        }
+        return 0;
+    case WM_DESTROY:
+        Shell_NotifyIconW(NIM_DELETE, &tray);
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(h, msg, w, l);
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
+    CreateMutexW(nullptr, FALSE, L"Silvester67"); // bleibt bis Prozessende bestehen
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { // läuft schon: vorhandenes Fenster öffnen
+        AllowSetForegroundWindow(ASFW_ANY);
+        PostMessageW(FindWindowW(L"Silvester67", nullptr), WM_OPEN, 0, 0);
+        return 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     srand(GetTickCount());
     newYear = target = toMs(SYSTEMTIME NEW_YEAR);
@@ -475,8 +525,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
                          nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED); // PC und Bildschirm wach halten
+    tray.hWnd = hwnd;
+    tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_INFO;
+    tray.uCallbackMessage = WM_TRAY;
+    tray.hIcon = wc.hIcon;
+    wcscpy(tray.szTip, L"Silvester 67");
+    wcscpy(tray.szInfoTitle, L"Silvester 67 läuft im Hintergrund");
+    wcscpy(tray.szInfo, L"Erscheint eine Minute vor Mitternacht. Klick auf das Symbol öffnet das Fenster.");
+    Shell_NotifyIconW(NIM_ADD, &tray);
     tick();
-    ShowWindow(hwnd, SW_SHOW);
     SetTimer(hwnd, 1, 50, nullptr);
 
     MSG m;
